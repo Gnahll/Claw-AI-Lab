@@ -62,7 +62,7 @@ def test_automatic_isolated_short_execution_and_decision(case, monkeypatch):
     client = Review()
     assert execution.run_experiment(*case, review_client=client)["success"]
     assert client.calls == 1
-    assert calls[0][0] != case[0] and calls[0][1:] == (True, 150)
+    assert calls[0][0] != case[0] and calls[0][1:] == (True, 450)
     assert calls[1] == (case[0], False, None)
     assert list(case[1].rglob("method_review.json"))
 
