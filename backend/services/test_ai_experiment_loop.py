@@ -179,7 +179,13 @@ class ExperimentLoopTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"same graph signal"):
             revision_plan(reply,{"graph_detail":"shared-unweighted"},{},SPECTRAL)
         a = revision_plan(reply,{"graph_detail":"(weighted-unweighted)+shared"},{},SPECTRAL)
-        self.assertEqual(a["steps_per_arm"],900)
+        self.assertEqual(a["steps_per_arm"],1350)
+
+    def test_short_training_budget_tiers(self):
+        from ai_experiment_pilot import B_FAMILY, BUDGETS
+        self.assertEqual(BUDGETS[OSGK], {"screen": 300, "compare": 450, "confirm": 900})
+        self.assertEqual(BUDGETS[B_FAMILY], {"screen": 900, "compare": 1350, "confirm": 1350})
+        self.assertEqual(BUDGETS[SPECTRAL], {"screen": 900, "compare": 1350, "confirm": 1350})
 
     def test_real_signal_gate_rejects_same_control(self):
         import importlib
