@@ -11,9 +11,9 @@ from ai_experiment_geometry import OSGK, SPECTRAL, slots_for
 
 B_FAMILY = "cirb_mask_boundary"
 BUDGETS = {
-    OSGK: {"screen": 150, "compare": 300, "confirm": 450},
-    B_FAMILY: {"screen": 450, "compare": 900, "confirm": 1350},
-    SPECTRAL: {"screen": 450, "compare": 900, "confirm": 1350},
+    OSGK: {"screen": 300, "compare": 450, "confirm": 900},
+    B_FAMILY: {"screen": 900, "compare": 1350, "confirm": 1350},
+    SPECTRAL: {"screen": 900, "compare": 1350, "confirm": 1350},
 }
 
 
