@@ -106,9 +106,10 @@ def validate_spec(spec: dict[str, Any]) -> None:
         raise ValueError("Unknown or missing training specification fields")
     if spec.get("training_phase", "auto") not in ("auto", "short", "long"):
         raise ValueError("Unknown training_phase")
-    budget = spec.get("pilot_steps", 150)
-    if type(budget) is not int or not 1 <= budget <= 1350:
-        raise ValueError("pilot_steps must be between 1 and 1350")
+    from researchclaw.training.method_review import DEFAULT_PILOT, SHORT_LIMIT
+    budget = spec.get("pilot_steps", DEFAULT_PILOT)
+    if type(budget) is not int or not 1 <= budget <= SHORT_LIMIT:
+        raise ValueError(f"pilot_steps must be between 1 and {SHORT_LIMIT}")
     gain = spec.get("min_validation_f1_gain")
     if gain is not None and (type(gain) not in (float, int) or not 0 <= gain <= 1):
         raise ValueError("min_validation_f1_gain must be a fraction between zero and one")

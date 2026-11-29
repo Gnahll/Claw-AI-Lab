@@ -14,17 +14,18 @@ import time
 
 from researchclaw.data.coverage import file_sha256
 from researchclaw.training.jobs import job_lock, process_token, read_json, require_idle_gpu, verify_inputs, write_json
+from researchclaw.training.method_review import DEFAULT_PILOT, SHORT_LIMIT
 
 
 def needs_review(spec):
     total = spec.get("epochs", 1) * spec.get("steps_per_epoch", 3)
-    return spec.get("training_phase") == "long" or total > 1350
+    return spec.get("training_phase") == "long" or total > SHORT_LIMIT
 
 
 def pilot_budget(spec):
     per_epoch = spec.get("steps_per_epoch", 3)
     total = spec.get("epochs", 1) * per_epoch
-    limit = min(spec.get("pilot_steps", 150), total - 1)
+    limit = min(spec.get("pilot_steps", DEFAULT_PILOT), total - 1)
     if limit < 1:
         raise ValueError("Long training must leave at least one update after its pilot")
     return max(1, limit // per_epoch), min(per_epoch, limit)

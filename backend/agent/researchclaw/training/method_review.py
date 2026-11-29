@@ -13,7 +13,7 @@ import yaml
 from researchclaw.training.verified_run import file_hash, source_manifest
 
 SHORT_LIMIT = 1350
-DEFAULT_PILOT = 150
+DEFAULT_PILOT = 450
 STEP_KEYS = {"target_steps", "max_steps", "num_train_steps", "total_steps", "training_steps",
              "optimizer_steps", "num_training_steps", "target_updates", "total_updates", "max_updates"}
 EPOCH_KEYS = {"epochs", "num_epochs", "max_epochs", "num_train_epochs"}
