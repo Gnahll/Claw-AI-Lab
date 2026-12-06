@@ -14,7 +14,7 @@ const STATUS_ICONS: Record<string, { color: string; icon: string }> = {
 
 type SubmitMode = 'lab' | 'reproduce';
 type ReferencePdfUpload = { name: string; contentBase64: string };
-type ProjectResources = { codebases?: string; datasets?: string; checkpoints?: string; requireTraining: boolean; gpuUuid: string; optionalExperiments: string[]; runsPerCondition: number; timeBudgetHours: number };
+type ProjectResources = { codebases?: string; datasets?: string; checkpoints?: string; requireTraining: boolean; gpuUuid: string; optionalExperiments: string[]; runsPerCondition: number; timeBudgetHours: number; minApGain?: number; shortSteps?: number | null };
 
 const OPTIONAL_EXPERIMENTS = [
   { key: 'ablation', zh: '消融实验', en: 'Ablation study' },
@@ -40,6 +40,7 @@ interface Props {
   onPause: (projectId: string) => void;
   onRestart: (projectId: string) => void;
   onDelete: (projectId: string) => void;
+  onUpdateShortTrainConfig?: (projectId: string, minApGain: number, shortSteps: number | null) => void;
   onQuickSubmit: (
     topic: string,
     mode: SubmitMode,
@@ -51,7 +52,7 @@ interface Props {
   ) => void;
 }
 
-export default function ProjectPanel({ projects, connected, selectedProjectId, artifactsByProject, discussionMode, onToggleDiscussion, onSelect, onResume, onPause, onRestart, onDelete, onQuickSubmit }: Props) {
+export default function ProjectPanel({ projects, connected, selectedProjectId, artifactsByProject, discussionMode, onToggleDiscussion, onSelect, onResume, onPause, onRestart, onDelete, onUpdateShortTrainConfig, onQuickSubmit }: Props) {
   const [panelOpen, setPanelOpen] = useState(true);
   const [mode, setMode] = useState<SubmitMode>('lab');
   const [topicInput, setTopicInput] = useState('');
@@ -70,6 +71,10 @@ export default function ProjectPanel({ projects, connected, selectedProjectId, a
   const [optionalExperiments, setOptionalExperiments] = useState<string[]>([]);
   const [runsPerCondition, setRunsPerCondition] = useState(1);
   const [timeBudgetHours, setTimeBudgetHours] = useState(0);
+  const [minApGainInput, setMinApGainInput] = useState('');
+  const [shortStepsInput, setShortStepsInput] = useState('');
+  const [editGainMap, setEditGainMap] = useState<Record<string, string>>({});
+  const [editStepsMap, setEditStepsMap] = useState<Record<string, string>>({});
   const referenceFileInputRef = useRef<HTMLInputElement | null>(null);
   const { t, locale } = useLocale();
 
@@ -132,7 +137,17 @@ export default function ProjectPanel({ projects, connected, selectedProjectId, a
     const angles = mode === 'lab'
       ? anglesInput.split(/[,，、;；]/).map(s => s.trim()).filter(Boolean)
       : [];
-    const paths: ProjectResources = { requireTraining, gpuUuid: gpuUuid.trim(), optionalExperiments, runsPerCondition, timeBudgetHours };
+    const parsedGain = minApGainInput.trim() === '' ? 0 : Number(minApGainInput);
+    const parsedSteps = shortStepsInput.trim() === '' ? null : Number(shortStepsInput);
+    const paths: ProjectResources = {
+      requireTraining,
+      gpuUuid: gpuUuid.trim(),
+      optionalExperiments,
+      runsPerCondition,
+      timeBudgetHours,
+      minApGain: Number.isFinite(parsedGain) && parsedGain >= 0 ? parsedGain : 0,
+      shortSteps: parsedSteps !== null && Number.isFinite(parsedSteps) && parsedSteps > 0 ? Math.floor(parsedSteps) : null,
+    };
     if (codebasesPath.trim()) paths.codebases = codebasesPath.trim();
     if (datasetsPath.trim()) paths.datasets = datasetsPath.trim();
     if (checkpointsPath.trim()) paths.checkpoints = checkpointsPath.trim();
@@ -388,6 +403,34 @@ export default function ProjectPanel({ projects, connected, selectedProjectId, a
                   {[2, 4, 8, 12, 24, 48, 72].map(n => <option key={n} value={n}>{locale === 'zh' ? `${n} 小时` : `${n} h`}</option>)}
                 </select>
               </label>
+              <div className="paths-grid" style={{ marginTop: 6, marginBottom: 6 }}>
+                <label className="path-field">
+                  <span className="path-label">{locale === 'zh' ? '短训通过最小提升 (ΔAP %，留空/0 = 有提高即通过)' : 'Min Short-Train ΔAP (%, empty/0 = any gain > 0)'}</span>
+                  <input
+                    className="path-input"
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    placeholder={locale === 'zh' ? '默认 > 0（有提高即通过）' : 'Default > 0 (any improvement)'}
+                    value={minApGainInput}
+                    onChange={e => setMinApGainInput(e.target.value)}
+                    disabled={!connected}
+                  />
+                </label>
+                <label className="path-field">
+                  <span className="path-label">{locale === 'zh' ? '短训步数（留空 = 按方案默认，可自填步数）' : 'Short-Train Steps (empty = budget default)'}</span>
+                  <input
+                    className="path-input"
+                    type="number"
+                    step="50"
+                    min="0"
+                    placeholder={locale === 'zh' ? '如 600 / 900 / 1350' : 'e.g. 600 / 900 / 1350'}
+                    value={shortStepsInput}
+                    onChange={e => setShortStepsInput(e.target.value)}
+                    disabled={!connected}
+                  />
+                </label>
+              </div>
               <label className="path-field">
                 <span className="path-label">{locale === 'zh' ? '已授权的 GPU UUID（多卡用英文逗号分隔，同一实验 DDP 多卡训练；留空仅用 CPU）' : 'Authorized GPU UUID(s) (comma-separated for multi-GPU DDP training of one experiment; empty = CPU only)'}</span>
                 <input className="path-input" value={gpuUuid} onChange={e => setGpuUuid(e.target.value)} placeholder="GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx,GPU-…" disabled={!connected} />
@@ -478,6 +521,51 @@ export default function ProjectPanel({ projects, connected, selectedProjectId, a
                             <pre className="project-intervention-detail">{proj.intervention}</pre>
                           </div>
                         )}
+
+                        {/* Short-train gate & steps config */}
+                        <div className="paths-grid" style={{ margin: '8px 0', gap: 6 }} onClick={(e) => e.stopPropagation()}>
+                          <label className="path-field">
+                            <span className="path-label">{locale === 'zh' ? '短训最小提升 ΔAP（0=有提高即通过）' : 'Min ΔAP (0=any >0)'}</span>
+                            <input
+                              className="path-input"
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              value={editGainMap[proj.projectId] ?? String(proj.minApGain ?? 0)}
+                              onChange={(e) => setEditGainMap((prev) => ({ ...prev, [proj.projectId]: e.target.value }))}
+                              disabled={!connected}
+                            />
+                          </label>
+                          <label className="path-field">
+                            <span className="path-label">{locale === 'zh' ? '短训步数（留空=默认）' : 'Short Steps (empty=default)'}</span>
+                            <input
+                              className="path-input"
+                              type="number"
+                              step="50"
+                              min="0"
+                              placeholder={locale === 'zh' ? '默认' : 'Default'}
+                              value={editStepsMap[proj.projectId] ?? (proj.shortSteps ? String(proj.shortSteps) : '')}
+                              onChange={(e) => setEditStepsMap((prev) => ({ ...prev, [proj.projectId]: e.target.value }))}
+                              disabled={!connected}
+                            />
+                          </label>
+                          {connected && onUpdateShortTrainConfig && (
+                            <button
+                              className="project-resume-btn"
+                              type="button"
+                              style={{ alignSelf: 'end', padding: '4px 10px' }}
+                              onClick={() => {
+                                const rawG = editGainMap[proj.projectId] ?? String(proj.minApGain ?? 0);
+                                const rawS = editStepsMap[proj.projectId] ?? (proj.shortSteps ? String(proj.shortSteps) : '');
+                                const gVal = rawG.trim() === '' ? 0 : Math.max(0, Number(rawG) || 0);
+                                const sVal = rawS.trim() === '' ? null : (Number(rawS) > 0 ? Math.floor(Number(rawS)) : null);
+                                onUpdateShortTrainConfig(proj.projectId, gVal, sVal);
+                              }}
+                            >
+                              {locale === 'zh' ? '保存短训设置' : 'Save Short Config'}
+                            </button>
+                          )}
+                        </div>
 
                         {/* Actions */}
                         <div className="project-detail-actions">

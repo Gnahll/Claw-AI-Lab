@@ -353,6 +353,8 @@ export interface ProjectInfo {
   topic: string;
   configPath: string;
   intervention?: string;
+  minApGain?: number;
+  shortSteps?: number | null;
 }
 
 // ===================== WebSocket Protocol =====================
