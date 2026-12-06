@@ -141,7 +141,7 @@ def evidence(run: Path, family: str) -> dict:
     artifacts.update(_paired_updates(run, folders, family, steps, budget))
     return {"run": run.name, "revision": revision["revision"], "family": family, "metrics": metrics,
             "short_endpoint": steps, "actual_updates_each": budget, "long_endpoint": setup["long_steps"], "scenes": scenes,
-            "min_ap_gain": policy["min_ap_gain"], "max_ap25_drop": policy["max_ap25_drop"],
+            "min_ap_gain": policy.get("min_ap_gain", 0.0), "max_ap25_drop": policy.get("max_ap25_drop", 0.1),
             "probe": probe, "artifacts": artifacts}
 
 

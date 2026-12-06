@@ -166,9 +166,18 @@ def terminal_result(run: Path, expected_scenes: int, family="cirb_mask_boundary"
 
 def is_pass(metrics: dict, policy: dict) -> bool:
     method, *controls = FAMILIES[policy["family"]][2]
-    return all(metrics[method]["AP"] - metrics[name]["AP"] >= policy["min_ap_gain"]
-               and metrics[method]["AP25"] - metrics[name]["AP25"] >= -policy["max_ap25_drop"]
-               for name in controls)
+    min_gain = policy.get("min_ap_gain", 0.0)
+    max_drop = policy.get("max_ap25_drop", 0.1)
+    for name in controls:
+        ap_diff = metrics[method]["AP"] - metrics[name]["AP"]
+        if min_gain is None or min_gain <= 0:
+            if not (ap_diff > 0.0):
+                return False
+        elif ap_diff < min_gain:
+            return False
+        if metrics[method]["AP25"] - metrics[name]["AP25"] < -max_drop:
+            return False
+    return True
 
 
 def call_model(repo: Path, payload: dict) -> dict:
@@ -418,8 +427,9 @@ def _tick(project: Path, repo: Path, model, active, launch) -> None:
         return
     payload = {
         "outcome": outcome, "metrics": metrics, "observed_error_categories": errors,
-        "scenes": policy["scenes"], "min_ap_gain": policy["min_ap_gain"],
-        "max_ap25_drop": policy["max_ap25_drop"],
+        "scenes": policy["scenes"], "min_ap_gain": policy.get("min_ap_gain", 0.0),
+        "max_ap25_drop": policy.get("max_ap25_drop", 0.1),
+        "short_steps": policy.get("short_steps"),
         "progress": read(run / "status.json").get("counts", {}),
         "actions": actions, "history": [event for event in state["history"][-18:]
                                        if "decision" in event or "metrics" in event],
@@ -455,7 +465,7 @@ def _tick(project: Path, repo: Path, model, active, launch) -> None:
         if decision["action"] == "revise_method":
             formulas, revision = proposal(reply, state.get("formulas", {}), state["tested"], slots)
             numeric_check(formulas)
-            experiment = revision_plan(reply, formulas, state.get("formulas", {}), family)
+            experiment = revision_plan(reply, formulas, state.get("formulas", {}), family, short_steps_override=policy.get("short_steps"))
             decision.update(parent=reply["parent"], formulas=formulas, revision=revision,
                             mechanism_plan=experiment)
             state.pop("last_rejected", None)

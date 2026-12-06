@@ -17,7 +17,7 @@ BUDGETS = {
 }
 
 
-def revision_plan(reply, formulas, previous, family):
+def revision_plan(reply, formulas, previous, family, short_steps_override=None):
     slots = B_SLOTS if family == B_FAMILY else slots_for(family)
     before = previous if reply["parent"] == "current" else {}
     changed = sorted(name for name in set(before) | set(formulas) if before.get(name) != formulas.get(name))
@@ -35,8 +35,11 @@ def revision_plan(reply, formulas, previous, family):
     if slot not in changed:
         raise ValueError("experiment.observable must name one changed insertion point, e.g. graph_detail")
     detail = (json.dumps(observation,ensure_ascii=False) if not isinstance(observation,str) else observation)[:700]
+    steps_per_arm = (int(short_steps_override)
+                     if isinstance(short_steps_override, int) and not isinstance(short_steps_override, bool) and short_steps_override > 0
+                     else BUDGETS[family][design["budget"]])
     plan = {"parent_formulas":before,"changed_slots":changed,"budget_profile":design["budget"],
-            "steps_per_arm":BUDGETS[family][design["budget"]],"pilot_steps":8,"observable":slot,
+            "steps_per_arm":steps_per_arm,"pilot_steps":8,"observable":slot,
             "observable_detail":detail}
     for key in ("question","expected","budget_reason"):
         value = design.get(key)

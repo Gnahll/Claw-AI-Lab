@@ -343,6 +343,17 @@ export default function App() {
                 ws.send(JSON.stringify({ command: 'restart_project', projectId }));
               }
             }}
+            onUpdateShortTrainConfig={(projectId, minApGain, shortSteps) => {
+              const ws = agentWsRef.current;
+              if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({
+                  command: 'update_short_train_config',
+                  projectId,
+                  minApGain,
+                  shortSteps,
+                }));
+              }
+            }}
             onDelete={(projectId) => {
               const ws = agentWsRef.current;
               if (ws && ws.readyState === WebSocket.OPEN) {
@@ -369,6 +380,8 @@ export default function App() {
                   checkpointsDir: paths?.checkpoints || undefined,
                   requireTraining: paths.requireTraining,
                   gpuUuid: paths.gpuUuid,
+                  minApGain: paths.minApGain ?? 0,
+                  shortSteps: paths.shortSteps ?? null,
                   optionalExperiments: paths.optionalExperiments,
                   runsPerCondition: paths.runsPerCondition,
                   timeBudgetHours: paths.timeBudgetHours,
@@ -441,6 +454,7 @@ export default function App() {
               command: 'chat_input',
               content,
               targetLayer: targetLayer || 'all',
+              projectId: state.selectedProjectId || undefined,
             }));
             dispatch({
               type: 'chat_message',

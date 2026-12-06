@@ -163,6 +163,231 @@ LAYER_INPUT_QUEUE: dict[str, str] = {
 
 # ── Human Feedback Persistence ───────────────────────────────────────────────
 
+
+
+def _update_project_short_train_config(state: "BridgeState", project_id: str, min_ap_gain: float, short_steps: int | None) -> tuple[bool, str]:
+    proj_dir = state.projects_dir() / project_id
+    if not proj_dir.is_dir():
+        return False, f"项目 [{project_id}] 不存在"
+    min_gain = max(0.0, float(min_ap_gain))
+    steps_val = int(short_steps) if (short_steps is not None and int(short_steps) > 0) else None
+
+    policy_path = proj_dir / "ai_experiment_policy.json"
+    if policy_path.is_file():
+        policy = _read_json(policy_path) or {}
+        policy["min_ap_gain"] = min_gain
+        if steps_val is not None:
+            policy["short_steps"] = steps_val
+        else:
+            policy.pop("short_steps", None)
+        _write_json(policy_path, policy)
+
+    meta = _read_json(proj_dir / "project_meta.json") or {}
+    cfg_path = Path(meta["config_path"]) if meta.get("config_path") else None
+    if cfg_path and cfg_path.is_file():
+        try:
+            import yaml as _yaml
+            parsed = _yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+            exp = parsed.setdefault("experiment", {})
+            exp["min_ap_gain"] = min_gain
+            if steps_val is not None:
+                exp["short_steps"] = steps_val
+            else:
+                exp.pop("short_steps", None)
+            cfg_path.write_text(_yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        except Exception:
+            pass
+
+    gain_desc = "有提高即通过 (>0)" if min_gain <= 0 else f"≥ +{min_gain:.2f} AP"
+    steps_desc = f"{steps_val} 步" if steps_val is not None else "按方案默认"
+    return True, f"已更新 [{project_id}] 短训检测配置：最小提升={gain_desc}，短训步数={steps_desc}"
+
+
+def _tail_text(path: Path, max_lines: int = 25) -> str:
+    if not path.is_file():
+        return ""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(lines[-max_lines:])[-1500:]
+    except OSError:
+        return ""
+
+
+def _collect_diagnostic_snapshot(state: "BridgeState", project_id: str = "") -> dict:
+    projects = list_all_projects(state)
+    target_ids: list[str] = []
+    if project_id and (state.projects_dir() / project_id).is_dir():
+        target_ids.append(project_id)
+    for p in projects:
+        pid = p["projectId"]
+        if pid not in target_ids and (p["status"] in ("interrupted", "running", "queued") or p.get("intervention")):
+            target_ids.append(pid)
+    if not target_ids:
+        target_ids = [p["projectId"] for p in projects[:5]]
+
+    details = []
+    for pid in target_ids[:5]:
+        proj_dir = state.projects_dir() / pid
+        meta = _read_json(proj_dir / "project_meta.json") or {}
+        policy = _read_json(proj_dir / "ai_experiment_policy.json") or {}
+        hist = _read_json(proj_dir / "ai_experiment_history.json") or {}
+        cp = _read_json(proj_dir / "checkpoint.json") or {}
+        run_name = hist.get("run", "")
+        run_status = _read_json(proj_dir / run_name / "status.json") if run_name else {}
+        err_tail = ""
+        if run_name:
+            for log_name in ("training.log", "stderr.log", "driver.log"):
+                t = _tail_text(proj_dir / run_name / log_name, 20)
+                if t:
+                    err_tail = f"{log_name}: {t}"
+                    break
+        if not err_tail:
+            for a in state.agents.values():
+                if a.project_id == pid and a.run_dir:
+                    err_tail = _tail_text(Path(a.run_dir) / "stderr.log", 20)
+                    if err_tail:
+                        break
+        details.append({
+            "projectId": pid,
+            "meta_status": meta.get("status"),
+            "intervention": meta.get("intervention", ""),
+            "last_completed_stage": cp.get("last_completed_stage", 0),
+            "ai_loop_enabled": policy.get("enabled"),
+            "ai_loop_min_ap_gain": policy.get("min_ap_gain", 0.0),
+            "ai_loop_short_steps": policy.get("short_steps"),
+            "ai_loop_status": hist.get("status"),
+            "ai_loop_run": run_name,
+            "ai_loop_history_tail": hist.get("history", [])[-3:],
+            "run_status": run_status,
+            "log_tail": err_tail,
+        })
+
+    gpu_summary = ""
+    try:
+        gpu_summary = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=index,utilization.gpu,memory.used,memory.total", "--format=csv,noheader"],
+            text=True, timeout=5,
+        ).strip()
+    except Exception:
+        gpu_summary = "unavailable"
+
+    return {"projects": details, "gpus": gpu_summary}
+
+
+async def _resolve_feedback_with_ai(
+    state: "BridgeState", content: str, target_layer: str, message_id: str, project_id: str = ""
+) -> list[dict]:
+    messages: list[dict] = []
+    _init_intent_llm(state)
+    client = globals().get("_feedback_llm_client") or _intent_llm_client
+    snapshot = _collect_diagnostic_snapshot(state, project_id)
+
+    if client is None:
+        return [msg_feedback_ack(message_id, "已记录反馈（内置 AI 客户端未配置 API Key，无法自动诊断断点）。", target_layer)]
+
+    system_prompt = (
+        "你是 Claw-AI-Lab 科研实验平台的内置调度与诊断 AI。用户通过底部人工反馈区向你发送指令或反馈（常见于解决流程断点、卡死、恢复中断项目、修改短训参数、查看错误原因）。\n"
+        "请严格基于输入的项目快照与 GPU 状态进行分析，并返回严格 JSON（不要 Markdown 代码块）：\n"
+        "{\n"
+        '  "reply": "用清晰简洁的中文向用户说明诊断结果、已执行的修复动作和当前状态",\n'
+        '  "actions": [\n'
+        '    {"type": "resume_project", "projectId": "..."},  // 恢复中断/卡住的主流程项目\n'
+        '    {"type": "clear_intervention", "projectId": "..."},  // 清除人工介入标记并恢复运行\n'
+        '    {"type": "resume_ai_loop", "projectId": "..."},  // 重置 ai_experiment_history 断点（如 needs_attention/await_ai/exhausted -> running）并启用循环\n'
+        '    {"type": "update_short_config", "projectId": "...", "minApGain": 0.0, "shortSteps": 900},  // 修改短训阈值或步数\n'
+        '    {"type": "restart_project", "projectId": "..."}  // 仅当用户明确要求重头重跑时使用\n'
+        "  ]\n"
+        "}\n"
+        "如果不需要修改任何状态（仅问答/诊断），actions 传 []。只能使用快照中真实存在的 projectId。"
+    )
+    user_msg = json.dumps({
+        "user_feedback": content,
+        "target_layer": target_layer,
+        "selected_project_id": project_id or None,
+        "platform_snapshot": snapshot,
+    }, ensure_ascii=False)
+
+    try:
+        resp = await asyncio.get_event_loop().run_in_executor(
+            None,
+            lambda: client.chat(
+                [{"role": "user", "content": user_msg}],
+                system=system_prompt,
+                json_mode=True,
+                max_tokens=1200,
+                temperature=0.1,
+            ),
+        )
+        parsed = json.loads(resp.content)
+        reply_text = str(parsed.get("reply") or "已完成诊断。").strip()
+        actions = parsed.get("actions") if isinstance(parsed.get("actions"), list) else []
+    except Exception as exc:
+        reply_text = f"已记录人工反馈；调用内置 AI 诊断时出错: {type(exc).__name__}: {str(exc)[:160]}"
+        return [msg_feedback_ack(message_id, reply_text, target_layer)]
+
+    executed_notes: list[str] = []
+    mutated = False
+    valid_pids = {p["projectId"] for p in snapshot.get("projects", [])}
+    for act in actions:
+        if not isinstance(act, dict):
+            continue
+        atype = act.get("type")
+        pid = act.get("projectId", "")
+        if not pid or pid not in valid_pids:
+            continue
+        proj_dir = state.projects_dir() / pid
+        if atype == "clear_intervention":
+            meta_p = proj_dir / "project_meta.json"
+            meta = _read_json(meta_p) or {}
+            meta.pop("intervention", None)
+            _write_json(meta_p, meta)
+            messages.extend(resume_project(state, pid))
+            messages.extend(schedule_idle_agents(state))
+            executed_notes.append(f"已清除 [{pid}] 阻塞标记并恢复调度")
+            mutated = True
+        elif atype == "resume_project":
+            messages.extend(resume_project(state, pid))
+            messages.extend(schedule_idle_agents(state))
+            executed_notes.append(f"已从断点恢复项目 [{pid}]")
+            mutated = True
+        elif atype == "restart_project":
+            messages.extend(_restart_project(state, pid))
+            messages.extend(schedule_idle_agents(state))
+            executed_notes.append(f"已重启项目 [{pid}]")
+            mutated = True
+        elif atype == "resume_ai_loop":
+            pol_p = proj_dir / "ai_experiment_policy.json"
+            hist_p = proj_dir / "ai_experiment_history.json"
+            if pol_p.is_file():
+                pol = _read_json(pol_p) or {}
+                pol["enabled"] = True
+                _write_json(pol_p, pol)
+            if hist_p.is_file():
+                hist = _read_json(hist_p) or {}
+                hist["status"] = "running"
+                hist["next_check"] = 0
+                hist["retries"] = 0
+                _write_json(hist_p, hist)
+            executed_notes.append(f"已重置 [{pid}] AI 实验循环断点为 running")
+            mutated = True
+        elif atype == "update_short_config":
+            ok, msg = _update_project_short_train_config(
+                state, pid,
+                float(act.get("minApGain", 0.0)),
+                int(act["shortSteps"]) if act.get("shortSteps") else None,
+            )
+            executed_notes.append(msg)
+            if ok:
+                mutated = True
+
+    if executed_notes:
+        reply_text = reply_text + "\n\n[内置 AI 已执行操作]\n- " + "\n- ".join(executed_notes)
+    if mutated:
+        messages.append(msg_project_list(list_all_projects(state)))
+    messages.append(msg_feedback_ack(message_id, reply_text, target_layer))
+    return messages
+
+
 def _save_feedback(state: "BridgeState", content: str, target_layer: str, message_id: str) -> None:
     """Persist human feedback to disk so running agents can pick it up.
 
@@ -259,7 +484,18 @@ def _init_intent_llm(state: "BridgeState") -> None:
             sys.path.insert(0, agent_dir)
         from researchclaw.llm.client import LLMClient, LLMConfig
 
-        api_key = os.environ.get("RESEARCHCLAW_API_KEY", "")
+        env_file = Path(state.agent_package_dir).parent.parent / ".env"
+        dot_env: dict[str, str] = {}
+        if env_file.is_file():
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                k, sep, v = line.strip().partition("=")
+                if sep and not k.startswith("#"):
+                    dot_env[k] = v.strip().strip('"').strip("'")
+            for k in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"):
+                if dot_env.get(k):
+                    os.environ.setdefault(k, dot_env[k])
+
+        api_key = os.environ.get("RESEARCHCLAW_API_KEY", "") or dot_env.get("RESEARCHCLAW_API_KEY", "")
 
         # Read api_key from project YAML configs if not in env
         if not api_key:
@@ -286,17 +522,24 @@ def _init_intent_llm(state: "BridgeState") -> None:
             return
 
         from researchclaw.llm import resolve_provider_base_url
-        base_url = resolve_provider_base_url(
-            "openai-compatible", os.environ.get("RESEARCHCLAW_BASE_URL", "")
-        )
-        model = os.environ.get("RESEARCHCLAW_MODEL", "gpt-4o")
+        raw_base = os.environ.get("RESEARCHCLAW_BASE_URL", "") or dot_env.get("RESEARCHCLAW_BASE_URL", "")
+        base_url = resolve_provider_base_url("openai-compatible", raw_base)
+        model = os.environ.get("RESEARCHCLAW_MODEL", "") or dot_env.get("RESEARCHCLAW_MODEL", "gpt-4o")
         _intent_llm_client = LLMClient(LLMConfig(
             base_url=base_url,
             api_key=api_key,
             primary_model=model,
             fallback_models=[],
             max_retries=1,
-            timeout_sec=10,
+            timeout_sec=15,
+        ))
+        globals()["_feedback_llm_client"] = LLMClient(LLMConfig(
+            base_url=base_url,
+            api_key=api_key,
+            primary_model=model,
+            fallback_models=[],
+            max_retries=1,
+            timeout_sec=45,
         ))
         print(f"[intent-llm] Initialized ({base_url})")
     except Exception as exc:
@@ -2082,6 +2325,21 @@ def list_all_projects(state: BridgeState) -> list[dict]:
                     pass
 
         intervention = meta.get("intervention", "") if meta else ""
+        ai_policy = _read_json(proj_dir / "ai_experiment_policy.json") or {}
+        min_ap_gain = ai_policy.get("min_ap_gain")
+        short_steps = ai_policy.get("short_steps")
+        if min_ap_gain is None and config_path and Path(config_path).is_file():
+            try:
+                import yaml as _yaml
+                _cfg_exp = (_yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}).get("experiment", {})
+                if "min_ap_gain" in _cfg_exp:
+                    min_ap_gain = _cfg_exp.get("min_ap_gain")
+                if short_steps is None and "short_steps" in _cfg_exp:
+                    short_steps = _cfg_exp.get("short_steps")
+            except Exception:
+                pass
+        if min_ap_gain is None:
+            min_ap_gain = 0.0
 
         result.append({
             "projectId": project_id,
@@ -2094,6 +2352,8 @@ def list_all_projects(state: BridgeState) -> list[dict]:
             "topic": topic,
             "configPath": config_path,
             "intervention": intervention,
+            "minApGain": float(min_ap_gain),
+            "shortSteps": int(short_steps) if isinstance(short_steps, (int, float)) and int(short_steps) > 0 else None,
         })
 
     return result
@@ -2269,6 +2529,8 @@ def _generate_config_from_template(
     runs_per_condition: int = 3,
     time_budget_hours: int = 0,
     research_details: str = "",
+    min_ap_gain: float = 0.0,
+    short_steps: int | None = None,
 ) -> str:
     """Generate a project-specific YAML config from the default template.
 
@@ -2321,8 +2583,15 @@ def _generate_config_from_template(
     research = parsed.setdefault("research", {})
     research.update(topic=full_topic, details=research_details.strip(), reference_papers=reference_papers or [])
     experiment = parsed.setdefault("experiment", {})
-    experiment.update(require_training=require_training, gpu_uuid=gpu_uuid, training_job_dir="",
-                      runs_per_condition=runs_per_condition)
+    experiment.update(
+        require_training=require_training,
+        gpu_uuid=gpu_uuid,
+        training_job_dir="",
+        runs_per_condition=runs_per_condition,
+        min_ap_gain=float(min_ap_gain if min_ap_gain is not None else 0.0),
+    )
+    if isinstance(short_steps, int) and short_steps > 0:
+        experiment["short_steps"] = int(short_steps)
     if time_budget_hours:
         experiment["time_budget_sec"] = time_budget_hours * 3600
     if optional_experiments is not None:
@@ -2487,6 +2756,8 @@ def quick_submit_project(
                 optional_experiments=_po.get("optional_experiments"),
                 runs_per_condition=_po.get("runs_per_condition", 3),
                 time_budget_hours=_po.get("time_budget_hours", 0),
+            min_ap_gain=_po.get("min_ap_gain", 0.0),
+            short_steps=_po.get("short_steps"),
             )
         except Exception as e:
             messages.append(msg_log(sys_agent, f"配置生成失败: {e}", "error"))
@@ -2531,6 +2802,8 @@ def quick_submit_project(
             optional_experiments=_po.get("optional_experiments"),
             runs_per_condition=_po.get("runs_per_condition", 3),
             time_budget_hours=_po.get("time_budget_hours", 0),
+            min_ap_gain=_po.get("min_ap_gain", 0.0),
+            short_steps=_po.get("short_steps"),
         )
     except Exception as e:
         messages.append(msg_log(sys_agent, f"配置生成失败: {e}", "error"))
@@ -2574,6 +2847,8 @@ def quick_submit_project(
                 optional_experiments=_po.get("optional_experiments"),
                 runs_per_condition=_po.get("runs_per_condition", 3),
                 time_budget_hours=_po.get("time_budget_hours", 0),
+            min_ap_gain=_po.get("min_ap_gain", 0.0),
+            short_steps=_po.get("short_steps"),
             )
         except Exception as e:
             messages.append(msg_log(sys_agent, f"配置生成失败 [{name}]: {e}", "error"))
@@ -3498,6 +3773,8 @@ async def handle_command(state: BridgeState, data: dict) -> list[dict]:
             "optional_experiments": data.get("optionalExperiments"),
             "runs_per_condition": data.get("runsPerCondition", 3),
             "time_budget_hours": data.get("timeBudgetHours", 0),
+            "min_ap_gain": float(data.get("minApGain", 0.0) if data.get("minApGain") not in (None, "") else 0.0),
+            "short_steps": int(data["shortSteps"]) if data.get("shortSteps") not in (None, "", 0, "0") else None,
         }
         messages.extend(quick_submit_project(state, topic, project_id, mode, angles, ref_papers,
                                              reference_files, path_overrides,
@@ -3579,40 +3856,29 @@ async def handle_command(state: BridgeState, data: dict) -> list[dict]:
         state.lab_batches.pop(project_id, None)
         messages.append(msg_project_list(list_all_projects(state)))
 
+    elif cmd == "update_short_train_config":
+        project_id = data.get("projectId", "")
+        min_ap_gain = float(data.get("minApGain", 0.0) if data.get("minApGain") not in (None, "") else 0.0)
+        raw_steps = data.get("shortSteps")
+        short_steps = int(raw_steps) if raw_steps not in (None, "", 0, "0") else None
+        ok, msg = _update_project_short_train_config(state, project_id, min_ap_gain, short_steps)
+        sys_agent = LobsterAgent(id="system", name="系统", layer="experiment", run_id="", run_dir="", config_path="")
+        messages.append(msg_log(sys_agent, msg, "info" if ok else "error"))
+        messages.append(msg_project_list(list_all_projects(state)))
+
     elif cmd == "human_feedback":
         content = data.get("content", "")
         target_layer = data.get("targetLayer", "all")
+        project_id = data.get("projectId", "")
         message_id = data.get("messageId", f"fb-{_uid()}")
 
         sys_agent = LobsterAgent(
             id="system", name="系统", layer=target_layer if target_layer != "all" else "idea",
             run_id="", run_dir="", config_path="",
         )
-        messages.append(msg_log(sys_agent, f"收到人工反馈: {content[:80]}{'...' if len(content) > 80 else ''}", "info"))
-
+        messages.append(msg_log(sys_agent, f"收到人工反馈，正在交由内置 AI 诊断处理: {content[:80]}{'...' if len(content) > 80 else ''}", "info"))
         _save_feedback(state, content, target_layer, message_id)
-
-        injected_projects = []
-        for agent in state.agents.values():
-            if not agent.run_dir or agent.status not in ("working", "idle"):
-                continue
-            if target_layer != "all" and agent.layer != target_layer:
-                continue
-            if agent.project_id:
-                injected_projects.append(agent.project_id)
-
-        if injected_projects:
-            unique = sorted(set(injected_projects))
-            plan_hint = (
-                f"已将反馈注入 {len(unique)} 个项目的 prompt 上下文中 "
-                f"({', '.join(unique)})。"
-                f"当前阶段完成后，下一个阶段的 LLM 将读取并参考你的反馈来调整执行计划。"
-            )
-        else:
-            plan_hint = (
-                f"已记录反馈。当前无匹配的运行中项目，反馈将在新任务启动时生效。"
-            )
-        messages.append(msg_feedback_ack(message_id, plan_hint, target_layer))
+        messages.extend(await _resolve_feedback_with_ai(state, content, target_layer, message_id, project_id))
 
     elif cmd == "get_download_url":
         project_id = data.get("projectId", "")
