@@ -3094,11 +3094,37 @@ def _execute_literature_screen(
                             "prompt_chars": len(sp.system) + len(sp.user)}, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
-            resp = _chat_with_prompt(llm, sp.system, sp.user,
-                                     json_mode=sp.json_mode, max_tokens=sp.max_tokens)
-            (stage_dir / f"screening_response_{index:03d}.json").write_text(resp.content, encoding="utf-8")
-            payload = _safe_json_loads(resp.content, {})
-            if not isinstance(payload, dict) or not isinstance(payload.get("shortlist"), list):
+            payload = None
+            resp = None
+            max_batch_attempts = 2
+            for batch_attempt in range(1, max_batch_attempts + 1):
+                resp = _chat_with_prompt(llm, sp.system, sp.user,
+                                         json_mode=sp.json_mode, max_tokens=sp.max_tokens)
+                (stage_dir / f"screening_response_{index:03d}.json").write_text(resp.content, encoding="utf-8")
+                meta = {
+                    "batch_index": index,
+                    "attempt": batch_attempt,
+                    "model": getattr(resp, "model", ""),
+                    "finish_reason": getattr(resp, "finish_reason", ""),
+                    "truncated": bool(getattr(resp, "truncated", False)),
+                    "prompt_tokens": int(getattr(resp, "prompt_tokens", 0) or 0),
+                    "completion_tokens": int(getattr(resp, "completion_tokens", 0) or 0),
+                    "total_tokens": int(getattr(resp, "total_tokens", 0) or 0),
+                    "content_bytes": len((resp.content or "").encode("utf-8")),
+                    "stream_diag": (resp.raw.get("_stream_diag") if isinstance(getattr(resp, "raw", None), dict) else None),
+                }
+                (stage_dir / f"screening_response_{index:03d}_meta.json").write_text(
+                    json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                candidate_payload = _safe_json_loads(resp.content, {})
+                if isinstance(candidate_payload, dict) and isinstance(candidate_payload.get("shortlist"), list):
+                    payload = candidate_payload
+                    break
+                logger.warning(
+                    "Invalid screening response in batch %d (attempt %d/%d, bytes=%d, finish_reason=%r)",
+                    index, batch_attempt, max_batch_attempts, meta["content_bytes"], meta["finish_reason"],
+                )
+            if payload is None:
                 return fail_screen(f"Invalid screening response in batch {index}; retry S5 without inventing assessments.")
             batch_titles = {str(row.get("title", "")).strip().casefold() for row in batch}
             shortlist.extend(row for row in payload["shortlist"] if isinstance(row, dict)

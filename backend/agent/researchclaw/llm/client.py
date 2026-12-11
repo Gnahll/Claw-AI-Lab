@@ -341,40 +341,131 @@ class LLMClient:
         return self._raw_call(model, messages, max_tokens, temperature, json_mode)
 
     @staticmethod
-    def _stream_read(req: urllib.request.Request, timeout: int) -> dict:
+    def _extract_text_fragment(value: Any) -> str:
+        """Extract plain text from string or structured content-block payloads."""
+        if isinstance(value, str):
+            return value
+        if isinstance(value, list):
+            parts: list[str] = []
+            for item in value:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict):
+                    txt = item.get("text") or item.get("content") or ""
+                    if isinstance(txt, str):
+                        parts.append(txt)
+            return "".join(parts)
+        return ""
+
+    @classmethod
+    def _stream_read(cls, req: urllib.request.Request, timeout: int) -> dict:
         """Send a streaming request and reassemble into a standard response dict."""
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             chunks: list[str] = []
+            reasoning_chars = 0
             finish_reason = None
             model_name = ""
-            usage = {}
+            usage: dict[str, Any] = {}
+            sse_events = 0
+            stream_error: Any = None
+            raw_lines: list[str] = []
+            raw_chars = 0
             for raw_line in resp:
                 line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line or not line.startswith("data: "):
+                if not line:
                     continue
-                payload = line[6:]
+                if raw_chars < 4000 and len(raw_lines) < 40:
+                    raw_lines.append(line)
+                    raw_chars += len(line) + 1
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if not payload:
+                    continue
                 if payload == "[DONE]":
                     break
                 try:
                     event = json.loads(payload)
                 except (json.JSONDecodeError, ValueError):
                     continue
+                if not isinstance(event, dict):
+                    continue
+                sse_events += 1
+                if event.get("error"):
+                    stream_error = event["error"]
                 if not model_name:
                     model_name = event.get("model", "")
                 if event.get("usage"):
                     usage = event["usage"]
-                for choice in event.get("choices", []):
-                    delta = choice.get("delta", {})
-                    if delta.get("content"):
-                        chunks.append(delta["content"])
+                for choice in event.get("choices", []) or []:
+                    if not isinstance(choice, dict):
+                        continue
+                    delta = choice.get("delta") or {}
+                    if isinstance(delta, dict):
+                        piece = cls._extract_text_fragment(delta.get("content"))
+                        if piece:
+                            chunks.append(piece)
+                        rc = cls._extract_text_fragment(
+                            delta.get("reasoning_content") or delta.get("reasoning")
+                        )
+                        if rc:
+                            reasoning_chars += len(rc)
+                    msg = choice.get("message") or {}
+                    if isinstance(msg, dict) and not chunks:
+                        mpiece = cls._extract_text_fragment(msg.get("content"))
+                        if mpiece:
+                            chunks.append(mpiece)
+                    if isinstance(choice.get("text"), str) and choice["text"]:
+                        chunks.append(choice["text"])
                     if choice.get("finish_reason"):
                         finish_reason = choice["finish_reason"]
+
+            raw_preview = "\n".join(raw_lines)[:1500]
+            diag = {
+                "sse_events": sse_events,
+                "finish_reason": finish_reason,
+                "usage": usage,
+                "reasoning_chars": reasoning_chars,
+                "raw_preview": raw_preview,
+            }
+
+            if stream_error is not None and not "".join(chunks).strip():
+                return {"error": stream_error, "_stream_diag": diag}
+
+            # Fallback for gateways that ignore stream=True and return a plain JSON body
+            if sse_events == 0 and raw_lines:
+                try:
+                    parsed = json.loads("\n".join(raw_lines))
+                except (json.JSONDecodeError, ValueError):
+                    parsed = None
+                if isinstance(parsed, dict):
+                    if "error" in parsed:
+                        parsed["_stream_diag"] = diag
+                        return parsed
+                    if parsed.get("choices"):
+                        c0 = parsed["choices"][0] if isinstance(parsed["choices"], list) else {}
+                        msg0 = c0.get("message", {}) if isinstance(c0, dict) else {}
+                        txt0 = cls._extract_text_fragment(msg0.get("content")) or (
+                            c0.get("text", "") if isinstance(c0, dict) else ""
+                        )
+                        parsed_usage = parsed.get("usage") or {}
+                        diag["finish_reason"] = c0.get("finish_reason") if isinstance(c0, dict) else None
+                        diag["usage"] = parsed_usage
+                        return {
+                            "choices": [{"message": {"content": txt0, "role": "assistant"},
+                                         "finish_reason": diag["finish_reason"]}],
+                            "model": parsed.get("model", model_name),
+                            "usage": parsed_usage,
+                            "_stream_diag": diag,
+                        }
+
             content = "".join(chunks)
             return {
                 "choices": [{"message": {"content": content, "role": "assistant"},
                              "finish_reason": finish_reason}],
                 "model": model_name,
                 "usage": usage,
+                "_stream_diag": diag,
             }
 
     def _raw_call(
@@ -499,7 +590,21 @@ class LLMClient:
         usage = data.get("usage", {})
 
         message = choice.get("message", {})
-        content = message.get("content") or ""
+        content = self._extract_text_fragment(message.get("content")) if isinstance(message, dict) else ""
+        finish_reason = choice.get("finish_reason", "") or ""
+        if not content.strip():
+            diag = data.get("_stream_diag") if isinstance(data, dict) else None
+            logger.warning(
+                "Empty LLM content extracted (model=%s, finish_reason=%r, usage=%s, diag=%s)",
+                data.get("model", model),
+                finish_reason,
+                usage,
+                diag,
+            )
+            raise ConnectionError(
+                f"Empty LLM response content (model={data.get('model', model)}, "
+                f"finish_reason={finish_reason!r}, usage={usage})"
+            )
 
         return LLMResponse(
             content=content,
@@ -507,8 +612,8 @@ class LLMClient:
             prompt_tokens=usage.get("prompt_tokens", 0),
             completion_tokens=usage.get("completion_tokens", 0),
             total_tokens=usage.get("total_tokens", 0),
-            finish_reason=choice.get("finish_reason", ""),
-            truncated=(choice.get("finish_reason", "") == "length"),
+            finish_reason=finish_reason,
+            truncated=(finish_reason == "length"),
             raw=data,
         )
 
